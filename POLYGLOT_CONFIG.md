@@ -49,7 +49,7 @@ The thermostat uses 3 dedicated commands to control operating mode and heating s
 For each thermostat discovered on your account, nodes are created serially 1-by-1 with PG3 confirmation:
 1. **Controller Node** (`controller`):
    - **Status Drivers**:
-     - NodeServer Online (`ST` — Online / Offline, UOM 2)
+     - NodeServer Online (`ST` — Online / Offline, UOM 2; reports `Offline` if NuHeat OAuth authentication is missing or expired)
      - Last Update (`TIME` — timestamp, UOM 151 on IoX 5.8+ / UOM 58 on ISY-994 labeled as "Time since node started")
    - **Heartbeat**: Toggles `DON` / `DOF` on each short poll.
    - **Commands**:
@@ -62,7 +62,7 @@ For each thermostat discovered on your account, nodes are created serially 1-by-
      - Operating Mode (`CLIMD` — Auto, Hold, Permanent Hold)
      - Heat State (`CLIHCS` — Idle, Heating)
      - Hold Time (`GV4` — duration in minutes [UOM 45]; displays remaining minutes on Temporary Hold; 0 in Auto and Permanent Hold)
-     - Online Status (`GV5` — Online / Offline, UOM 2)
+     - Online Status (`GV5` — Online / Offline, UOM 2; also reports `Offline` when NuHeat OAuth authentication has expired)
      - Last Update (`TIME` — timestamp, UOM 151 on IoX 5.8+ / UOM 58 on ISY-994 labeled as "Time since node started")
      - Daily Energy (`GV0` — kWh, UOM 33)
      - Last 7 Days Energy (`GV1` — kWh, UOM 33)

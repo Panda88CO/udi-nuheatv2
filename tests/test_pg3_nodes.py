@@ -414,7 +414,7 @@ class TestPG3Nodes(unittest.TestCase):
         self.assertTrue(os.path.isfile(version_path))
         with open(version_path, 'r') as f:
             v_content = f.read().strip()
-        self.assertEqual(v_content, "2.2.25")
+        self.assertEqual(v_content, "2.2.26")
 
         # Check editors.xml
         editors_path = os.path.join(repo_dir, 'profile', 'editor', 'editors.xml')
@@ -798,7 +798,7 @@ class TestPG3Nodes(unittest.TestCase):
     def test_build_profile_definition(self):
         # Fahrenheit profile with UOM 151
         profile_f_151 = _build_profile_definition(temp_unit="F", time_uom=151)
-        self.assertEqual(profile_f_151['version'], "2.2.25")
+        self.assertEqual(profile_f_151['version'], "2.2.26")
         editors_f = {e['id']: e for e in profile_f_151['editors']}
         self.assertIn('TEMPF', editors_f)
         self.assertIn('TEMPFINPUT', editors_f)
@@ -1104,6 +1104,175 @@ class TestPG3Nodes(unittest.TestCase):
             self.assertIn('name', d)
             self.assertTrue(len(d['name']) > 0)
         self.assertEqual([d for d in year_node.drivers if d['driver'] == 'ST'][0]['name'], 'Energy')
+
+    def test_start_unauthenticated_and_expired_sets_nodes_offline(self):
+        # Case A: Unauthenticated at startup with persisted DB thermostat nodes
+        added_nodes = {}
+        db_nodes = [
+            {'address': 'controller', 'nodeDefId': 'controller', 'name': 'NuHeat'},
+            {'address': '111222', 'nodeDefId': 'thermostatf', 'name': 'Master Bath'},
+            {'address': '333444', 'nodeDefId': 'thermostatc', 'name': 'Guest Bath'},
+        ]
+
+        controller = Controller(self.mock_poly, 'controller', 'controller', 'NuHeat')
+        controller.customParam_done = True
+        controller.customNsDone = True
+        controller.config_done = True
+        controller.oauthReady = True
+        controller._publish_profile = MagicMock()
+        controller.oauth.getAccessToken = MagicMock(return_value=None)
+
+        def mock_add(node):
+            added_nodes[node.address] = node
+            controller.node_done(node)
+
+        self.mock_poly.addNode = MagicMock(side_effect=mock_add)
+        self.mock_poly.getNodesFromDb = MagicMock(return_value=db_nodes)
+        self.mock_poly.getNodes = MagicMock(side_effect=lambda: added_nodes)
+
+        controller.start()
+
+        self.assertEqual(controller.getDriver('ST')['value'], 0)
+        self.assertIn('auth', controller.Notices)
+        self.assertIn('111222', added_nodes)
+        self.assertIn('333444', added_nodes)
+        self.assertEqual(added_nodes['111222'].getDriver('GV5')['value'], 0)
+        self.assertEqual(added_nodes['333444'].getDriver('GV5')['value'], 0)
+
+        # Case B: Stored token exists, but expiry is in the past (failed refresh)
+        controller2 = Controller(self.mock_poly, 'controller', 'controller', 'NuHeat')
+        controller2.customParam_done = True
+        controller2.customNsDone = True
+        controller2.config_done = True
+        controller2.oauthReady = True
+        controller2._publish_profile = MagicMock()
+        controller2.oauth._oauthTokens = {
+            'access_token': 'stale_expired_token',
+            'expiry': (datetime.now() - timedelta(minutes=10)).isoformat(),
+        }
+        controller2.oauth.getAccessToken = MagicMock(return_value='stale_expired_token')
+        self.mock_poly.Notices = {}
+        controller2.Notices = self.mock_poly.Notices
+
+        self.assertIsNone(controller2.get_access_token())
+        controller2.start()
+
+        self.assertEqual(controller2.getDriver('ST')['value'], 0)
+        self.assertIn('auth', controller2.Notices)
+        self.assertIn('expired', controller2.Notices['auth'].lower())
+        self.assertEqual(added_nodes['111222'].getDriver('GV5')['value'], 0)
+        self.assertEqual(added_nodes['333444'].getDriver('GV5')['value'], 0)
+
+    @patch('time.sleep')
+    @patch('requests.Session.request')
+    def test_poll_auth_expired_sets_controller_and_thermostats_offline_and_recovers(self, mock_request, mock_sleep):
+        controller = Controller(self.mock_poly, 'controller', 'controller', 'NuHeat')
+        controller.customParam_done = True
+        controller.handleCustomParamsDone = True
+        controller.oauth.getAccessToken = MagicMock(return_value='live_or_revoked_token')
+        controller.disco = 1
+        controller.setDriver('ST', 1, uom=2)
+
+        stat_node = ThermostatNode_F(self.mock_poly, '1262811', '1262811', 'Master Bath', controller=controller)
+        stat_node.setDriver('GV5', 1, uom=2)
+        stat_node.update_energy = MagicMock(return_value=True)
+        self.mock_poly.getNodes.return_value = {'controller': controller, '1262811': stat_node}
+
+        # 1. NuHeat API returns persistent 401 -> sets Controller ST=0, Thermostat GV5=0, and Notice
+        resp_401 = MagicMock()
+        resp_401.status_code = 401
+        resp_401.text = "Unauthorized"
+        mock_request.return_value = resp_401
+
+        res_short = controller.shortPoll()
+        self.assertFalse(res_short)
+        self.assertEqual(controller.getDriver('ST')['value'], 0)
+        self.assertEqual(stat_node.getDriver('GV5')['value'], 0)
+        self.assertIn('auth', controller.Notices)
+        self.assertIn('expired', controller.Notices['auth'].lower())
+        self.assertEqual(mock_request.call_count, 3)  # batch attempt + 2 retries, no per-node fallback
+
+        # longPoll also aborts on 401 and skips update_energy
+        res_long = controller.longPoll()
+        self.assertFalse(res_long)
+        stat_node.update_energy.assert_not_called()
+
+        # 2. Recovery via oauthHandler + subsequent 200 OK poll
+        resp_200 = MagicMock()
+        resp_200.status_code = 200
+        resp_200.json.return_value = [{
+            'serialNumber': '1262811',
+            'name': 'Master Bath',
+            'currentTemperature': 2100,
+            'setPointTemperature': 2200,
+            'mode': 1,
+            'isHeating': False,
+            'online': True,
+        }]
+        mock_request.side_effect = None
+        mock_request.return_value = resp_200
+        controller.discover = MagicMock()
+
+        controller.oauthHandler({'access_token': 'fresh_token'})
+        self.assertNotIn('auth', controller.Notices)
+        self.assertEqual(controller.getDriver('ST')['value'], 1)
+        controller.discover.assert_called_once()
+
+        # Force _auth_expired=True to verify API 200 recovery during poll restores ST=1 and GV5=1
+        controller._auth_expired = True
+        controller.setDriver('ST', 0, uom=2)
+        stat_node.setDriver('GV5', 0, uom=2)
+        res_recover = controller.shortPoll()
+        self.assertTrue(res_recover)
+        self.assertEqual(controller.getDriver('ST')['value'], 1)
+        self.assertEqual(stat_node.getDriver('GV5')['value'], 1)
+        self.assertNotIn('auth', controller.Notices)
+
+    def test_background_oauth_refresh_failure_marks_nodes_offline(self):
+        past_expiry = (datetime.now() - timedelta(minutes=1)).isoformat()
+
+        class FakeOAuthWithRefresh:
+            def __init__(self, polyglot):
+                self._oauthConfig = {'client_id': 'cid', 'client_secret': 'csec'}
+                self._oauthConfigOverride = {}
+                self._oauthConfigInitialized = True
+                self._oauthTokens = {'access_token': 'tok_old', 'expiry': past_expiry}
+
+            def getAccessToken(self):
+                return self._oauthTokens.get('access_token')
+
+            def updateOauthSettings(self, update):
+                self._oauthConfigOverride = update or {}
+
+            def _oAuthTokensRefresh(self):
+                # Simulates udi_interface.OAuth swallowing HTTPError without updating expiry
+                return None
+
+        with patch.object(controller_module, 'OAuth', FakeOAuthWithRefresh):
+            controller = Controller(self.mock_poly, 'controller', 'controller', 'NuHeat')
+            controller.client_id = 'cid'
+            controller.client_secret = 'csec'
+            stat_node = ThermostatNode_F(self.mock_poly, '1262811', '1262811', 'Master Bath', controller=controller)
+            stat_node.setDriver('GV5', 1, uom=2)
+            self.mock_poly.getNodes.return_value = {'controller': controller, '1262811': stat_node}
+
+            controller.oauth._oAuthTokensRefresh()
+
+            self.assertTrue(controller._oauth_refresh_failed)
+            self.assertEqual(controller.getDriver('ST')['value'], 0)
+            self.assertEqual(stat_node.getDriver('GV5')['value'], 0)
+            self.assertIn('auth', controller.Notices)
+            self.assertIn('expired', controller.Notices['auth'].lower())
+
+    def test_stop_sets_controller_offline(self):
+        controller = Controller(self.mock_poly, 'controller', 'controller', 'NuHeat')
+        controller.setDriver('ST', 1, uom=2)
+        controller.NuHeat = MagicMock()
+
+        controller.stop()
+
+        self.assertEqual(controller.getDriver('ST')['value'], 0)
+        controller.NuHeat.close.assert_called_once()
 
 
 if __name__ == '__main__':

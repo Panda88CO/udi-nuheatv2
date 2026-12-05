@@ -467,5 +467,50 @@ class TestNuHeatClient(unittest.TestCase):
         client.close()
         mock_session.close.assert_called_once()
 
+    @patch.object(requests.Session, 'request')
+    def test_missing_token_aborts_and_triggers_on_auth_error(self, mock_request):
+        auth_err_cb = MagicMock()
+        auth_ok_cb = MagicMock()
+        client = NuHeat(lambda: None, on_auth_error=auth_err_cb, on_auth_ok=auth_ok_cb)
+
+        res = client.get_account()
+        self.assertIsNone(res)
+        mock_request.assert_not_called()
+        self.assertTrue(client.auth_error)
+        auth_err_cb.assert_called_once()
+        auth_ok_cb.assert_not_called()
+
+    @patch('time.sleep')
+    @patch.object(requests.Session, 'request')
+    def test_persistent_401_triggers_auth_error_and_200_recovers(self, mock_request, mock_sleep):
+        auth_err_cb = MagicMock()
+        auth_ok_cb = MagicMock()
+
+        resp_401 = MagicMock()
+        resp_401.status_code = 401
+        resp_401.text = "Unauthorized"
+
+        resp_200 = MagicMock()
+        resp_200.status_code = 200
+        resp_200.json.return_value = {'userName': 'Recovered'}
+
+        # First get_account() -> 3 attempts (initial + 2 retries) returning 401
+        mock_request.side_effect = [resp_401, resp_401, resp_401, resp_200]
+
+        client = NuHeat('expired_or_revoked', on_auth_error=auth_err_cb, on_auth_ok=auth_ok_cb)
+        res_fail = client.get_account()
+        self.assertIsNone(res_fail)
+        self.assertEqual(mock_request.call_count, 3)
+        self.assertTrue(client.auth_error)
+        auth_err_cb.assert_called_once()
+        auth_ok_cb.assert_not_called()
+
+        # Subsequent call succeeds with 200 -> resets auth_error and calls on_auth_ok
+        res_ok = client.get_account()
+        self.assertEqual(res_ok, {'userName': 'Recovered'})
+        self.assertEqual(mock_request.call_count, 4)
+        self.assertFalse(client.auth_error)
+        auth_ok_cb.assert_called_once()
+
 if __name__ == '__main__':
     unittest.main()

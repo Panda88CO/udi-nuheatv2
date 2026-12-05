@@ -11,7 +11,7 @@ except ImportError:
 
 
 class NuHeat:
-    def __init__(self, token_or_provider, session=None):
+    def __init__(self, token_or_provider, session=None, on_auth_error=None, on_auth_ok=None):
         self.api_v2_url = "https://api.mynuheat.com/api/v2"
         self.api_v1_url = "https://api.mynuheat.com/api/v1"
         self.api_url = self.api_v2_url
@@ -20,6 +20,9 @@ class NuHeat:
         self._week_cache = {}
         self._month_cache = {}
         self.timeout = 10
+        self.auth_error = False
+        self._on_auth_error = on_auth_error
+        self._on_auth_ok = on_auth_ok
 
         if callable(token_or_provider):
             self._token_provider = token_or_provider
@@ -43,7 +46,27 @@ class NuHeat:
         return headers
 
     def set_access_token(self, token):
+        if token:
+            self.auth_error = False
         self._token_provider = lambda: str(token) if token else ""
+
+    def _notify_auth_error(self):
+        """Mark client auth as failed/expired and notify optional callback."""
+        self.auth_error = True
+        if callable(self._on_auth_error):
+            try:
+                self._on_auth_error()
+            except Exception as exc:
+                LOGGER.error(f"Error in on_auth_error callback: {exc}")
+
+    def _notify_auth_ok(self):
+        """Clear client auth error state and notify optional callback."""
+        self.auth_error = False
+        if callable(self._on_auth_ok):
+            try:
+                self._on_auth_ok()
+            except Exception as exc:
+                LOGGER.error(f"Error in on_auth_ok callback: {exc}")
 
     def _request(self, method: str, url: str, max_retries: int = 2, backoff: float = 2.0, **kwargs):
         """
@@ -61,6 +84,10 @@ class NuHeat:
             req_headers = dict(self.headers)
             if 'headers' in kwargs and kwargs['headers']:
                 req_headers.update(kwargs['headers'])
+            if 'Authorization' not in req_headers:
+                LOGGER.warning(f"NuHeat API [{method}] {url} aborted: missing or expired OAuth access token.")
+                self._notify_auth_error()
+                return last_resp
             call_kwargs = dict(kwargs)
             call_kwargs['headers'] = req_headers
 
@@ -102,6 +129,11 @@ class NuHeat:
                     time.sleep(wait_time)
                     continue
 
+                if r.status_code == 401:
+                    self._notify_auth_error()
+                elif 200 <= r.status_code < 300:
+                    self._notify_auth_ok()
+
                 return r
 
             except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
@@ -118,6 +150,9 @@ class NuHeat:
             except requests.exceptions.RequestException as exc:
                 LOGGER.error(f"NuHeat API [{method}] {url} request error: {exc}")
                 raise
+
+        if last_resp is not None and getattr(last_resp, 'status_code', None) == 401:
+            self._notify_auth_error()
 
         return last_resp
 

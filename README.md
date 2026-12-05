@@ -62,7 +62,7 @@ The NodeServer automatically detects your account's preferred temperature scale 
 
 - **Controller Node**:
   - **Drivers**:
-    - **NodeServer Online (`ST`)**: Indicates whether the NodeServer process is running and connected (Online / Offline, UOM 2).
+    - **NodeServer Online (`ST`)**: Indicates whether the NodeServer process is running and authenticated (Online / Offline, UOM 2). Reports `Offline` if NuHeat OAuth authentication is missing or expired.
     - **Last Update (`TIME`)**: Timestamp (UOM 151 on IoX 5.8+ / UOM 58 on ISY-994 labeled as "Time since node started") of the last successful communication/poll with the controller.
   - **Heartbeat (`DON` / `DOF`)**: Emits alternating `DON` and `DOF` control events on each short poll for ISY watchdog / heartbeat monitoring programs.
   - **Commands**:
@@ -73,7 +73,7 @@ The NodeServer automatically detects your account's preferred temperature scale 
   - **Operating Mode (`CLIMD`)**: Auto, Hold, or Permanent Hold.
   - **Heat State (`CLIHCS`)**: Idle or Heating.
   - **Hold Time (`GV4`)**: Duration in minutes (UOM 45); displays remaining minutes on Temporary Hold; 0 in Auto and Permanent Hold.
-  - **Online Status (`GV5`)**: Thermostat connection status (Online / Offline, UOM 2).
+  - **Online Status (`GV5`)**: Thermostat connection status (Online / Offline, UOM 2). Also reports `Offline` when NuHeat OAuth authentication has expired.
   - **Last Update (`TIME`)**: Timestamp (UOM 151 on IoX 5.8+ / UOM 58 on ISY-994 labeled as "Time since node started") of the last data refresh for this thermostat.
   - **Commands**:
     - **Set Auto (`SETAUTO`)**: Sets thermostat to follow internal schedule.

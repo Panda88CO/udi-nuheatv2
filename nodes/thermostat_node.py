@@ -152,6 +152,7 @@ class ThermostatNode(BaseNode):
         nuheat_client = getattr(self.controller, 'NuHeat', None)
         if nuheat_client is None:
             LOGGER.error("NuHeat client not available on controller")
+            self.setDriver('GV5', 0, uom=2)
             return False
 
         if stat is None:
@@ -258,6 +259,10 @@ class ThermostatNode(BaseNode):
             LOGGER.error(f"Error retrieving daily energy for {self.address}: {e}")
             day_used = None
 
+        if getattr(nuheat_client, 'auth_error', False) is True:
+            self.setDriver('GV5', 0, uom=2)
+            return False
+
         if day_used is not None and isinstance(day_used, (list, tuple)) and len(day_used) > 1:
             day_val = day_used[1]
             self.setDriver('GV0', day_val, uom=33)
@@ -271,6 +276,10 @@ class ThermostatNode(BaseNode):
             LOGGER.error(f"Error retrieving weekly energy for {self.address}: {e}")
             week_used = None
 
+        if getattr(nuheat_client, 'auth_error', False) is True:
+            self.setDriver('GV5', 0, uom=2)
+            return False
+
         if week_used is not None and isinstance(week_used, (list, tuple)) and len(week_used) > 1:
             week_val = week_used[1]
             self.setDriver('GV1', week_val, uom=33)
@@ -283,6 +292,10 @@ class ThermostatNode(BaseNode):
         except Exception as e:
             LOGGER.error(f"Error retrieving monthly energy for {self.address}: {e}")
             month_used = None
+
+        if getattr(nuheat_client, 'auth_error', False) is True:
+            self.setDriver('GV5', 0, uom=2)
+            return False
 
         if month_used is not None and isinstance(month_used, (list, tuple)) and len(month_used) > 1:
             month_val = month_used[1]
@@ -337,6 +350,8 @@ class ThermostatNode(BaseNode):
             return True
         else:
             LOGGER.error(f"set_mode_auto failed for {self.address}")
+            if getattr(nuheat_client, 'auth_error', False) is True:
+                self.setDriver('GV5', 0, uom=2)
             return False
 
     def set_permanent_hold(self, command=None):
@@ -375,6 +390,8 @@ class ThermostatNode(BaseNode):
             return True
         else:
             LOGGER.error(f"set_mode_manual failed for {self.address}")
+            if getattr(nuheat_client, 'auth_error', False) is True:
+                self.setDriver('GV5', 0, uom=2)
             return False
 
     def set_hold(self, command=None):
@@ -432,6 +449,8 @@ class ThermostatNode(BaseNode):
             return True
         else:
             LOGGER.error(f"set_mode_hold failed for {self.address}")
+            if getattr(nuheat_client, 'auth_error', False) is True:
+                self.setDriver('GV5', 0, uom=2)
             return False
 
     commands = {

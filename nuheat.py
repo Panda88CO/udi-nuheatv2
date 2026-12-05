@@ -1,12 +1,13 @@
 import json
 import sys
 import time
+from datetime import datetime
 import requests
 import threading
 
 from nodes.base import LOGGER, BaseNode, get_current_timestamp, is_uom151_supported, is_dynamic_profile_supported, apply_driver_names, register_profile_builder
 
-VERSION = "2.2.25"
+VERSION = "2.2.26"
 
 try:
     import udi_interface
@@ -280,7 +281,14 @@ class Controller(BaseNode):
         if hasattr(self.oauth, 'updateOauthSettings'):
             self.oauth.updateOauthSettings(oauth_defaults)
 
-        self.NuHeat = NuHeat(token_or_provider=self.get_access_token)
+        self._auth_expired = False
+        self._oauth_refresh_failed = False
+        self._wrap_oauth_refresh()
+        self.NuHeat = NuHeat(
+            token_or_provider=self.get_access_token,
+            on_auth_error=self._handle_auth_expired,
+            on_auth_ok=self._handle_auth_restored,
+        )
         self.temperature_scale = None
         self.temp_unit = "F"
         self.temp_uom = 17
@@ -569,12 +577,167 @@ class Controller(BaseNode):
         LOGGER.info(f"Temperature unit determined: {self.temp_unit} (UOM {self.temp_uom})")
         return self.temp_unit
 
+    def _delete_notice(self, key: str) -> None:
+        """Safely remove a PG3 notice by key."""
+        if hasattr(self.Notices, 'delete'):
+            try:
+                self.Notices.delete(key)
+            except Exception as exc:
+                LOGGER.debug(f"Could not delete notice '{key}': {exc}")
+        elif isinstance(self.Notices, dict):
+            self.Notices.pop(key, None)
+
+    def _is_oauth_token_expired(self) -> bool:
+        """Check if the stored OAuth token expiry timestamp is already in the past."""
+        oauth_tokens = getattr(self.oauth, '_oauthTokens', None)
+        if oauth_tokens is None or not hasattr(oauth_tokens, 'get'):
+            return False
+        expiry_str = oauth_tokens.get('expiry')
+        if not isinstance(expiry_str, str) or not expiry_str.strip():
+            return False
+        try:
+            expiry_dt = datetime.fromisoformat(expiry_str.strip().replace('Z', '+00:00'))
+            now_dt = datetime.now(expiry_dt.tzinfo) if expiry_dt.tzinfo else datetime.now()
+            return expiry_dt <= now_dt
+        except Exception:
+            return False
+
+    def _wrap_oauth_refresh(self) -> None:
+        """Wrap OAuth._oAuthTokensRefresh to detect failed background refresh attempts."""
+        orig_refresh = getattr(self.oauth, '_oAuthTokensRefresh', None)
+        if not callable(orig_refresh) or getattr(orig_refresh, '_nuheat_wrapped', False) is True:
+            return
+
+        def wrapped_refresh(*args, **kwargs):
+            oauth_tokens = getattr(self.oauth, '_oauthTokens', None)
+            old_expiry = (
+                oauth_tokens.get('expiry')
+                if oauth_tokens is not None and hasattr(oauth_tokens, 'get')
+                else None
+            )
+            try:
+                return orig_refresh(*args, **kwargs)
+            finally:
+                new_tokens = getattr(self.oauth, '_oauthTokens', None)
+                new_expiry = (
+                    new_tokens.get('expiry')
+                    if new_tokens is not None and hasattr(new_tokens, 'get')
+                    else None
+                )
+                if not isinstance(new_expiry, str) or new_expiry == old_expiry or self._is_oauth_token_expired():
+                    self._oauth_refresh_failed = True
+                    if self.is_oauth_configured():
+                        self._handle_auth_expired(
+                            "NuHeat authentication has expired. Please click 'Authenticate' in the PG3 dashboard to re-link your NuHeat account."
+                        )
+                else:
+                    self._oauth_refresh_failed = False
+
+        wrapped_refresh._nuheat_wrapped = True
+        self.oauth._oAuthTokensRefresh = wrapped_refresh
+
+    def _set_all_nodes_offline(self) -> None:
+        """Mark Controller (ST=0) and all thermostat nodes (GV5=0) Offline."""
+        self.setDriver('ST', 0, uom=2)
+
+        get_nodes = getattr(self.poly, 'getNodes', None)
+        nodes = get_nodes() if callable(get_nodes) else getattr(self, 'nodes', {})
+
+        # Restore persisted thermostat nodes from PG3 DB if not yet registered
+        get_nodes_db = getattr(self.poly, 'getNodesFromDb', None)
+        add_node = getattr(self.poly, 'addNode', getattr(self, 'addNode', None))
+        if callable(get_nodes_db) and callable(add_node):
+            try:
+                db_nodes = get_nodes_db()
+            except Exception as exc:
+                LOGGER.debug(f"Could not query PG3 DB nodes: {exc}")
+                db_nodes = None
+
+            if isinstance(db_nodes, list):
+                existing_addrs = (
+                    set(nodes.keys())
+                    if isinstance(nodes, dict)
+                    else {getattr(n, 'address', None) for n in (nodes or [])}
+                )
+                for db_node in db_nodes:
+                    if not isinstance(db_node, dict):
+                        continue
+                    addr = db_node.get('address')
+                    node_def_id = str(db_node.get('nodeDefId') or db_node.get('id') or '').lower()
+                    if not addr or addr == self.address or node_def_id not in ('thermostatf', 'thermostatc'):
+                        continue
+                    if addr in existing_addrs:
+                        continue
+                    name = db_node.get('name') or f"NuHeat {addr}"
+                    t_uom = 4 if node_def_id == 'thermostatc' else 17
+                    node_cls = ThermostatNode_C if node_def_id == 'thermostatc' else ThermostatNode_F
+                    stat_node = node_cls(
+                        self.poly,
+                        addr,
+                        addr,
+                        name,
+                        self,
+                        temp_uom=t_uom,
+                        time_uom=self.time_uom,
+                    )
+                    add_node(stat_node)
+                    self._wait_for_node_confirmed(addr, timeout=5.0)
+                    stat_node.setDriver('GV5', 0, uom=2)
+                    existing_addrs.add(addr)
+
+        nodes = get_nodes() if callable(get_nodes) else getattr(self, 'nodes', {})
+        nodes_iterable = nodes.values() if isinstance(nodes, dict) else (nodes or [])
+        for node in nodes_iterable:
+            if getattr(node, 'address', None) != self.address:
+                drivers = getattr(node, 'drivers', None)
+                has_gv5 = isinstance(drivers, list) and any(
+                    isinstance(d, dict) and d.get('driver') == 'GV5' for d in drivers
+                )
+                if has_gv5 or isinstance(node, ThermostatNode) or getattr(node, 'id', None) in ('thermostatf', 'thermostatc'):
+                    if hasattr(node, 'setDriver'):
+                        node.setDriver('GV5', 0, uom=2)
+
+    def _handle_auth_expired(self, message: str = None) -> None:
+        """Mark auth expired/unavailable, post PG3 Notice, and set Controller & thermostat nodes Offline."""
+        if not message:
+            if self._oauth_refresh_failed or self._is_oauth_token_expired() or self.disco == 1:
+                message = "NuHeat authentication has expired. Please click 'Authenticate' in the PG3 dashboard to re-link your NuHeat account."
+            else:
+                message = "Please click 'Authenticate' in the PG3 dashboard to link your NuHeat account."
+
+        if not self._auth_expired:
+            LOGGER.error(f"NuHeat authentication unavailable or expired — setting nodes Offline: {message}")
+
+        self._auth_expired = True
+        if hasattr(self.Notices, '__setitem__'):
+            self.Notices['auth'] = message
+        self._set_all_nodes_offline()
+
+    def _handle_auth_restored(self) -> None:
+        """Clear expired auth Notice and restore Controller Online status after successful API call."""
+        was_expired = self._auth_expired
+        self._auth_expired = False
+        self._oauth_refresh_failed = False
+        self._delete_notice('auth')
+        if was_expired:
+            LOGGER.info("NuHeat authentication restored — setting Controller Online.")
+            self.setDriver('ST', 1, uom=2)
+
     def get_access_token(self):
         try:
-            return self.oauth.getAccessToken()
+            token = self.oauth.getAccessToken()
         except (ValueError, KeyError, AttributeError) as e:
             LOGGER.debug(f"NuHeat getAccessToken: {e}")
+            token = None
+
+        if token and (self._oauth_refresh_failed or self._is_oauth_token_expired()):
+            LOGGER.error("NuHeat OAuth token is expired and refresh failed.")
+            self._handle_auth_expired(
+                "NuHeat authentication has expired. Please click 'Authenticate' in the PG3 dashboard to re-link your NuHeat account."
+            )
             return None
+
+        return token
 
     def is_oauth_configured(self):
         oauth_cfg = getattr(self.oauth, '_oauthConfig', {})
@@ -608,8 +771,7 @@ class Controller(BaseNode):
                 if hasattr(self.oauth, '_oauthConfigInitialized') and not self.oauth._oauthConfigInitialized:
                     if hasattr(self.oauth, 'customNsHandler'):
                         self.oauth.customNsHandler('oauth', {})
-                if hasattr(self.Notices, 'delete'):
-                    self.Notices.delete('oauth_creds')
+                self._delete_notice('oauth_creds')
 
     def customNsHandler(self, key, data):
         LOGGER.debug(f"customNsHandler called for {key}: {data}")
@@ -663,6 +825,7 @@ class Controller(BaseNode):
                 LOGGER.debug("OAuth configuration automatically populated from PG3 OAuth setup")
 
             elif key == 'oauthTokens':
+                self._oauth_refresh_failed = False
                 if hasattr(self.oauth, 'customNsHandler'):
                     self.oauth.customNsHandler(key, data)
 
@@ -685,9 +848,14 @@ class Controller(BaseNode):
                 time.sleep(0.5)
                 wait_seconds += 0.5
 
+            self._oauth_refresh_failed = False
+            self._auth_expired = False
+            if hasattr(self, 'NuHeat') and self.NuHeat is not None:
+                self.NuHeat.auth_error = False
+
             self.oauth.oauthHandler(token)
-            if hasattr(self.Notices, 'delete'):
-                self.Notices.delete('auth')
+            self._delete_notice('auth')
+            self.setDriver('ST', 1, uom=2)
             LOGGER.info("NuHeat OAuth token received successfully!")
             self.discover()
         except Exception as e:
@@ -796,7 +964,6 @@ class Controller(BaseNode):
 
         self.time_uom = self._determine_time_uom()
         apply_driver_names(self, use_dynamic=self._is_dynamic_profile_supported(), time_uom=self.time_uom, temp_unit=self.temp_unit)
-        self.setDriver('ST', 1, uom=2)
         self.update_profile()
 
         if not self.is_oauth_configured():
@@ -804,21 +971,21 @@ class Controller(BaseNode):
             if hasattr(self.Notices, '__setitem__'):
                 self.Notices['oauth_creds'] = "OAuth credentials required: Please configure 'clientId' and 'clientSecret' in Custom Configuration Parameters."
         else:
-            if hasattr(self.Notices, 'delete'):
-                self.Notices.delete('oauth_creds')
+            self._delete_notice('oauth_creds')
 
         token = self.get_access_token()
         if token:
-            if hasattr(self.Notices, 'delete'):
-                self.Notices.delete('auth')
+            self._auth_expired = False
+            self._delete_notice('auth')
+            self.setDriver('ST', 1, uom=2)
             # Wait to determine temperature unit before creating nodes
             self._determine_temp_unit()
             self.discover()
-            self.longPoll()
+            if not self._auth_expired:
+                self.longPoll()
         else:
             LOGGER.warning("NuHeat is not authenticated. Please click 'Authenticate' in the PG3 dashboard.")
-            if hasattr(self.Notices, '__setitem__'):
-                self.Notices['auth'] = "Please click 'Authenticate' in the PG3 dashboard to link your NuHeat account."
+            self._handle_auth_expired()
 
     def poll(self, polltype):
         if 'shortPoll' in polltype:
@@ -837,6 +1004,25 @@ class Controller(BaseNode):
             if hasattr(self, 'reportCmd'):
                 self.reportCmd('DOF')
 
+    def _batch_get_thermostats(self, caller: str):
+        """Fetch all thermostats in a single call. Returns (stats_by_serial, auth_failed)."""
+        if not hasattr(self, 'NuHeat') or self.NuHeat is None:
+            return None, False
+        try:
+            all_stats = self.NuHeat.get_thermostat()
+            if getattr(self.NuHeat, 'auth_error', False) is True:
+                self._handle_auth_expired(
+                    "NuHeat authentication has expired. Please click 'Authenticate' in the PG3 dashboard to re-link your NuHeat account."
+                )
+                return None, True
+            if isinstance(all_stats, list):
+                return {str(s.get('serialNumber')): s for s in all_stats if isinstance(s, dict)}, False
+            if isinstance(all_stats, dict) and 'serialNumber' in all_stats:
+                return {str(all_stats.get('serialNumber')): all_stats}, False
+        except Exception as e:
+            LOGGER.warning(f"Batch get_thermostat failed in {caller}, falling back to per-node queries: {e}")
+        return None, False
+
     def shortPoll(self):
         self.heartbeat()
         if self.disco == 1:
@@ -845,16 +1031,9 @@ class Controller(BaseNode):
             nodes_iterable = nodes.values() if isinstance(nodes, dict) else nodes
 
             # Batch retrieve all thermostat states in a single API call
-            stats_by_serial = None
-            if hasattr(self, 'NuHeat') and self.NuHeat is not None:
-                try:
-                    all_stats = self.NuHeat.get_thermostat()
-                    if isinstance(all_stats, list):
-                        stats_by_serial = {str(s.get('serialNumber')): s for s in all_stats if isinstance(s, dict)}
-                    elif isinstance(all_stats, dict) and 'serialNumber' in all_stats:
-                        stats_by_serial = {str(all_stats.get('serialNumber')): all_stats}
-                except Exception as e:
-                    LOGGER.warning(f"Batch get_thermostat failed in shortPoll, falling back to per-node queries: {e}")
+            stats_by_serial, auth_failed = self._batch_get_thermostats('shortPoll')
+            if auth_failed:
+                return False
 
             any_success = False
             for node in nodes_iterable:
@@ -863,11 +1042,22 @@ class Controller(BaseNode):
                         stat_data = stats_by_serial.get(str(node.address)) if stats_by_serial is not None else None
                         if node.update_info(stat=stat_data):
                             any_success = True
+                        elif getattr(self.NuHeat, 'auth_error', False) is True:
+                            self._handle_auth_expired(
+                                "NuHeat authentication has expired. Please click 'Authenticate' in the PG3 dashboard to re-link your NuHeat account."
+                            )
+                            return False
                     except Exception as e:
                         LOGGER.error(f"Error in shortPoll updating node {getattr(node, 'address', '')}: {e}")
             if any_success:
+                if self._auth_expired:
+                    self._handle_auth_restored()
                 self.setDriver('TIME', self.get_current_time(), uom=self.time_uom)
             return any_success
+        if self._oauth_refresh_failed or self._is_oauth_token_expired():
+            self._handle_auth_expired(
+                "NuHeat authentication has expired. Please click 'Authenticate' in the PG3 dashboard to re-link your NuHeat account."
+            )
         return False
 
     def longPoll(self):
@@ -877,16 +1067,9 @@ class Controller(BaseNode):
             nodes_iterable = nodes.values() if isinstance(nodes, dict) else nodes
 
             # Batch retrieve all thermostat states in a single API call for info update
-            stats_by_serial = None
-            if hasattr(self, 'NuHeat') and self.NuHeat is not None:
-                try:
-                    all_stats = self.NuHeat.get_thermostat()
-                    if isinstance(all_stats, list):
-                        stats_by_serial = {str(s.get('serialNumber')): s for s in all_stats if isinstance(s, dict)}
-                    elif isinstance(all_stats, dict) and 'serialNumber' in all_stats:
-                        stats_by_serial = {str(all_stats.get('serialNumber')): all_stats}
-                except Exception as e:
-                    LOGGER.warning(f"Batch get_thermostat failed in longPoll, falling back to per-node queries: {e}")
+            stats_by_serial, auth_failed = self._batch_get_thermostats('longPoll')
+            if auth_failed:
+                return False
 
             any_success = False
             for node in nodes_iterable:
@@ -898,35 +1081,58 @@ class Controller(BaseNode):
                                 any_success = True
                         except Exception as e:
                             LOGGER.error(f"Error in longPoll updating node info {getattr(node, 'address', '')}: {e}")
+                    if getattr(self.NuHeat, 'auth_error', False) is True:
+                        self._handle_auth_expired(
+                            "NuHeat authentication has expired. Please click 'Authenticate' in the PG3 dashboard to re-link your NuHeat account."
+                        )
+                        return False
                     if hasattr(node, 'update_energy'):
                         try:
                             if node.update_energy():
                                 any_success = True
                         except Exception as e:
                             LOGGER.error(f"Error in longPoll updating node energy {getattr(node, 'address', '')}: {e}")
+                    if getattr(self.NuHeat, 'auth_error', False) is True:
+                        self._handle_auth_expired(
+                            "NuHeat authentication has expired. Please click 'Authenticate' in the PG3 dashboard to re-link your NuHeat account."
+                        )
+                        return False
             if any_success:
+                if self._auth_expired:
+                    self._handle_auth_restored()
                 self.setDriver('TIME', self.get_current_time(), uom=self.time_uom)
             return any_success
+        if self._oauth_refresh_failed or self._is_oauth_token_expired():
+            self._handle_auth_expired(
+                "NuHeat authentication has expired. Please click 'Authenticate' in the PG3 dashboard to re-link your NuHeat account."
+            )
         return False
 
     def discover(self, *args, **kwargs):
         token = self.get_access_token()
         if not token:
             LOGGER.warning("Discover aborted: NuHeat is not authenticated.")
-            if hasattr(self.Notices, '__setitem__'):
-                self.Notices['auth'] = "Please click 'Authenticate' in the PG3 dashboard to link your NuHeat account."
+            self._handle_auth_expired()
             return
-
-        if hasattr(self.Notices, 'delete'):
-            self.Notices.delete('auth')
 
         # Wait and ensure temperature unit is resolved before creating nodes
         self._determine_temp_unit()
+        if getattr(self.NuHeat, 'auth_error', False) is True:
+            LOGGER.warning("Discover aborted: NuHeat authentication failed or expired.")
+            if not self._auth_expired:
+                self._handle_auth_expired()
+            return
 
         thermostats = self.NuHeat.get_thermostat()
         if not thermostats:
             LOGGER.warning("No thermostats found or error retrieving thermostats.")
+            if getattr(self.NuHeat, 'auth_error', False) is True and not self._auth_expired:
+                self._handle_auth_expired()
             return
+
+        self._auth_expired = False
+        self._delete_notice('auth')
+        self.setDriver('ST', 1, uom=2)
 
         if isinstance(thermostats, dict):
             thermostats = [thermostats]
@@ -1031,6 +1237,7 @@ class Controller(BaseNode):
     def stop(self):
         """Clean up resources on node server stop."""
         LOGGER.info('NuHeat plugin stopping...')
+        self.setDriver('ST', 0, uom=2)
         if hasattr(self, 'NuHeat') and hasattr(self.NuHeat, 'close'):
             self.NuHeat.close()
 
