@@ -37,9 +37,18 @@ class NuHeat:
             except Exception:
                 pass
 
+    def get_token(self, force_refresh: bool = False):
+        """Retrieve token from provider, optionally forcing a refresh attempt on 401."""
+        if callable(self._token_provider):
+            try:
+                return self._token_provider(force_refresh=force_refresh)
+            except TypeError:
+                return self._token_provider()
+        return str(self._token_provider) if self._token_provider else ""
+
     @property
     def headers(self):
-        token = self._token_provider()
+        token = self.get_token()
         headers = {'Content-Type': 'application/json'}
         if token:
             headers['Authorization'] = f'Bearer {token}'
@@ -48,7 +57,7 @@ class NuHeat:
     def set_access_token(self, token):
         if token:
             self.auth_error = False
-        self._token_provider = lambda: str(token) if token else ""
+        self._token_provider = lambda **kwargs: str(token) if token else ""
 
     def _notify_auth_error(self):
         """Mark client auth as failed/expired and notify optional callback."""
@@ -114,9 +123,14 @@ class NuHeat:
                 if r.status_code == 401 and attempt < max_retries:
                     LOGGER.warning(
                         f"NuHeat API [{method}] {url} returned 401 Unauthorized. "
-                        f"Retrying with fresh token (attempt {attempt + 1}/{max_retries})..."
+                        f"Attempting token refresh (attempt {attempt + 1}/{max_retries})..."
                     )
                     time.sleep(0.5)
+                    fresh_token = self.get_token(force_refresh=True)
+                    if not fresh_token:
+                        LOGGER.error(f"NuHeat API [{method}] {url}: Token refresh failed or re-authentication required.")
+                        self._notify_auth_error()
+                        return r
                     continue
 
                 # Server Errors (5xx)
